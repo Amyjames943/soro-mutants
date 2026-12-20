@@ -88,7 +88,7 @@ The installed binary follows Cargo's subcommand convention, so it can be invoked
 
 ### Shell completions
 
-Generate completions directly from the CLI's Clap command definition (Bash, Zsh, and Fish):
+Generate completions directly from the CLI's Clap command definition (Bash, Zsh, Fish, and PowerShell):
 
 ```bash
 # Bash: load for the current session
@@ -104,6 +104,19 @@ cargo soro-mutants completions fish > ~/.config/fish/completions/cargo-soro-muta
 ```
 
 Create the Fish completions directory first if it does not exist. The generated scripts complete the executable `cargo-soro-mutants` (which Cargo invokes through `cargo soro-mutants`). They are not checked into the repository.
+
+PowerShell (Windows PowerShell 5.1 and PowerShell 7+):
+
+```powershell
+# Load for the current session
+cargo soro-mutants completions powershell | Out-String | Invoke-Expression
+
+# Persist: append to your profile (create it first if needed)
+New-Item -ItemType File -Force -Path $PROFILE | Out-Null
+cargo soro-mutants completions powershell >> $PROFILE
+```
+
+The PowerShell script is produced by the same `clap_complete` generator as the other shells and registers a native `Register-ArgumentCompleter` for `cargo-soro-mutants`. Limitations: like the other generated scripts it completes the `cargo-soro-mutants` executable name, not the `cargo soro-mutants` subcommand form; values such as operator IDs are offered, but file-path arguments fall back to PowerShell's default path completion. The shell name is case-sensitive on the command line (`powershell`).
 
 Set `NO_COLOR` (for example, `NO_COLOR=1 cargo soro-mutants --help`) to disable
 ANSI color in Soro Mutants output, including help and argument errors. Any value,

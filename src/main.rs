@@ -352,7 +352,7 @@ enum Commands {
     },
     /// Generate shell completion scripts on stdout.
     Completions {
-        /// Target shell (bash, zsh, or fish).
+        /// Target shell (bash, zsh, fish, or powershell).
         #[arg(value_enum)]
         shell: CompletionShell,
     },
@@ -363,6 +363,8 @@ enum CompletionShell {
     Bash,
     Zsh,
     Fish,
+    #[value(name = "powershell")]
+    PowerShell,
 }
 
 impl From<CompletionShell> for Shell {
@@ -371,6 +373,7 @@ impl From<CompletionShell> for Shell {
             CompletionShell::Bash => Shell::Bash,
             CompletionShell::Zsh => Shell::Zsh,
             CompletionShell::Fish => Shell::Fish,
+            CompletionShell::PowerShell => Shell::PowerShell,
         }
     }
 }
