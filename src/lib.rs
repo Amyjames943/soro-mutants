@@ -4,6 +4,7 @@ pub mod command;
 pub mod filters;
 pub mod parser;
 pub mod report;
+pub mod span;
 
 pub mod extension {
     pub mod v1 {
@@ -12,6 +13,7 @@ pub mod extension {
             path::{Path, PathBuf},
         };
 
+        use crate::span::{validate_range, RangeError};
         use serde::Serialize;
 
         pub struct OperatorContext<'a> {
@@ -155,15 +157,16 @@ pub mod extension {
             let candidates = operator.discover(&context, &syntax)?;
 
             for candidate in &candidates {
-                if candidate.start_byte >= candidate.end_byte || candidate.end_byte > source.len() {
-                    return Err(format!("extension {id} returned an invalid source range"));
-                }
-                if !source.is_char_boundary(candidate.start_byte)
-                    || !source.is_char_boundary(candidate.end_byte)
-                {
-                    return Err(format!(
-                        "extension {id} returned a non-UTF-8-boundary source range"
-                    ));
+                match validate_range(source, candidate.start_byte, candidate.end_byte) {
+                    Ok(()) => {}
+                    Err(RangeError::NotCharBoundary { .. }) => {
+                        return Err(format!(
+                            "extension {id} returned a non-UTF-8-boundary source range"
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(format!("extension {id} returned an invalid source range"));
+                    }
                 }
             }
 
