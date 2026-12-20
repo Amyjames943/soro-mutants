@@ -5,7 +5,17 @@ mod redaction;
 mod sdk_reexports;
 
 use anyhow::{bail, Context, Result};
-use cargo_soro_mutants::report;
+use cargo_soro_mutants::{
+    filters::{parse_exclude_glob, parse_file_filter, parse_function_filter, Shard},
+    operators::{self, BUILTIN_OPERATORS, BUILTIN_OPERATOR_IDS},
+    report::{
+        self, escape_html, summary_by_file, summary_by_function, summary_by_operator,
+        OutcomeCounts, ReportOutcome as Outcome, ReportRecord, ReportRunTiming as RunTiming,
+        ReportTiming as MutantTiming, REPORT_SCHEMA_VERSION,
+    },
+    sampling::{self, SampleSpec, SamplingMetadata},
+    workspace::PackageSelection,
+};
 use clap::{ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use globset::{GlobSet, GlobSetBuilder};
@@ -13,11 +23,11 @@ use proc_macro2::Span;
 use redaction::redact_environment_secrets;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     env,
     ffi::OsString,
     fs,
     io::{self, Read, Write},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -30,9 +40,6 @@ use syn::{
 use wait_timeout::ChildExt;
 use walkdir::{DirEntry, WalkDir};
 
-mod filters;
-use filters::{parse_exclude_glob, parse_file_filter, parse_function_filter, Shard};
-
 #[derive(Parser, Debug)]
 #[command(name = "cargo-soro-mutants")]
 #[command(version)]
@@ -41,94 +48,6 @@ struct Cli {
     #[command(subcommand)]
     command: Commands,
 }
-
-/// All built-in mutation operators, sorted by ID.
-///
-/// Each entry is `(id, one-line description)`. The slice is kept in ascending
-/// lexicographic order so that `cargo soro-mutants operators` always emits a
-/// deterministic list without any runtime sorting.
-const BUILTIN_OPERATORS: &[(&str, &str)] = &[
-    ("AUTH-001", "remove a require_auth() call"),
-    (
-        "AUTH-002",
-        "replace require_auth() receiver with a different Address parameter",
-    ),
-    (
-        "AUTH-003",
-        "replace require_auth_for_args(...) argument set with an empty Soroban Vec",
-    ),
-    (
-        "AUTH-004",
-        "skip or redirect authorization through a simple local require_auth() helper",
-    ),
-    (
-        "AUTH-005",
-        "replace a stored admin/owner authority Address with another Address parameter",
-    ),
-    (
-        "AUTH-006",
-        "remove or redirect authorization in a recognized Soroban initialization entrypoint",
-    ),
-    (
-        "AUTH-007",
-        "remove or redirect authorization in a recognized Soroban contract upgrade entrypoint",
-    ),
-    ("CALL-001", "replace direct Env::invoke_contract dependency address with another typed Address parameter"),
-    ("CALL-002", "replace a generated contract-client call argument with another compatible typed parameter"),
-    ("CALL-003", "remove a supported generated contract-client return mismatch check"),
-    (
-        "EVENT-001",
-        "remove a Soroban event publication (env.events().publish(...))",
-    ),
-    (
-        "EVENT-002",
-        "remove a standalone #[contractevent] typed event publication",
-    ),
-    (
-        "EVENT-003",
-        "replace an Address field in a typed Soroban event with another Address parameter",
-    ),
-    (
-        "EVENT-004",
-        "replace a numeric field in a typed Soroban event with zero",
-    ),
-    (
-        "EVENT-005",
-        "replace a typed Soroban event topic Address with another Address parameter",
-    ),
-    (
-        "STORAGE-001",
-        "replace a direct Soroban storage class accessor with another storage class",
-    ),
-    (
-        "TOKEN-001",
-        "swap the sender and recipient arguments of a token transfer",
-    ),
-    (
-        "TOKEN-002",
-        "swap the owner and spender Address arguments of a token allowance call",
-    ),
-    (
-        "TOKEN-003",
-        "replace a typed token transfer amount with zero or one",
-    ),
-    (
-        "TOKEN-004",
-        "replace a recognized token client receiver with another in-scope token client",
-    ),
-    (
-        "TTL-001",
-        "remove an extend_ttl() call on a Soroban storage accessor",
-    ),
-    (
-        "TTL-002",
-        "renew storage TTL even when remaining lifetime exceeds threshold",
-    ),
-    (
-        "TTL-003",
-        "shorten storage TTL extension target to its threshold",
-    ),
-];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Runner {
@@ -147,11 +66,7 @@ enum Commands {
         #[arg(short = 'p', long = "package", value_name = "SPEC")]
         package: Vec<String>,
         /// Only list mutants produced by this operator ID, such as AUTH-001.
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new([
-            "AUTH-001", "AUTH-002", "AUTH-003", "AUTH-004", "AUTH-005", "AUTH-006", "AUTH-007",
-            "CALL-001", "CALL-002", "CALL-003", "EVENT-001", "EVENT-002", "EVENT-003", "EVENT-004", "EVENT-005",
-            "STORAGE-001", "TOKEN-001", "TOKEN-002", "TOKEN-003", "TOKEN-004", "TTL-001", "TTL-002", "TTL-003",
-        ]))]
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(BUILTIN_OPERATOR_IDS))]
         operator: Option<String>,
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
@@ -159,6 +74,12 @@ enum Commands {
         /// Select shard INDEX/TOTAL (one-based), after discovery filters.
         #[arg(long, value_name = "INDEX/TOTAL")]
         shard: Option<Shard>,
+        /// Select at most COUNT mutants reproducibly, before sharding (exploratory; not full coverage).
+        #[arg(long, value_name = "COUNT", requires = "sample_seed")]
+        sample: Option<NonZeroUsize>,
+        /// Unsigned integer seed that determines the --sample selection.
+        #[arg(long, value_name = "SEED", requires = "sample")]
+        sample_seed: Option<u64>,
         /// Only list mutants in source files ending with this path.
         #[arg(long, value_parser = parse_file_filter)]
         file: Option<String>,
@@ -193,11 +114,7 @@ enum Commands {
         #[arg(short = 'p', long = "package", value_name = "SPEC")]
         package: Vec<String>,
         /// Only execute mutants produced by this operator ID, such as AUTH-001.
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new([
-            "AUTH-001", "AUTH-002", "AUTH-003", "AUTH-004", "AUTH-005", "AUTH-006", "AUTH-007",
-            "CALL-001", "CALL-002", "CALL-003", "EVENT-001", "EVENT-002", "EVENT-003", "EVENT-004", "EVENT-005",
-            "STORAGE-001", "TOKEN-001", "TOKEN-002", "TOKEN-003", "TOKEN-004", "TTL-001", "TTL-002", "TTL-003",
-        ]))]
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(BUILTIN_OPERATOR_IDS))]
         operator: Option<String>,
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
@@ -205,6 +122,12 @@ enum Commands {
         /// Select shard INDEX/TOTAL (one-based), after discovery filters.
         #[arg(long, value_name = "INDEX/TOTAL")]
         shard: Option<Shard>,
+        /// Select at most COUNT mutants reproducibly, before sharding (exploratory; not full coverage).
+        #[arg(long, value_name = "COUNT", requires = "sample_seed")]
+        sample: Option<NonZeroUsize>,
+        /// Unsigned integer seed that determines the --sample selection.
+        #[arg(long, value_name = "SEED", requires = "sample")]
+        sample_seed: Option<u64>,
         /// Only execute mutants in source files ending with this path.
         #[arg(long, value_parser = parse_file_filter)]
         file: Option<String>,
@@ -411,6 +334,27 @@ fn select_shard(mutants: Vec<Mutant>, shard: Option<Shard>) -> Vec<Mutant> {
         .collect()
 }
 
+/// Applies `--sample` to the filtered selection, before sharding, so that the
+/// shards of one sampled run partition a single sample. Mutant IDs and report
+/// order are preserved.
+fn select_sample(
+    mutants: Vec<Mutant>,
+    spec: Option<SampleSpec>,
+) -> (Vec<Mutant>, Option<SamplingMetadata>) {
+    let Some(spec) = spec else {
+        return (mutants, None);
+    };
+    let (selected, metadata) = sampling::select(mutants, spec, |mutant, rank| {
+        rank.field(mutant.operator.as_bytes());
+        rank.field(normalized_report_path(&mutant.file).as_bytes());
+        rank.field(&(mutant.start_byte as u64).to_le_bytes());
+        rank.field(&(mutant.end_byte as u64).to_le_bytes());
+        rank.field(mutant.replacement.as_bytes());
+    });
+    diagnostics::note(&metadata.summary());
+    (selected, Some(metadata))
+}
+
 fn exclusion_set(patterns: Vec<globset::Glob>) -> Result<GlobSet> {
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
@@ -455,33 +399,6 @@ struct Mutant {
     end_byte: usize,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum Outcome {
-    Killed,
-    Survived,
-    Unviable,
-    Timeout,
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-struct MutantTiming {
-    total_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    compile_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    test_ms: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-struct RunTiming {
-    discovery_ms: u64,
-    baseline_ms: u64,
-    mutant_wall_ms: u64,
-    compile_ms: u64,
-    test_ms: u64,
-}
-
 #[derive(Clone, Debug, Serialize)]
 struct MutantResult {
     mutant: Mutant,
@@ -490,92 +407,27 @@ struct MutantResult {
     timing: Option<MutantTiming>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-struct OutcomeCounts {
-    generated: usize,
-    killed: usize,
-    survived: usize,
-    unviable: usize,
-    timeout: usize,
-}
+impl ReportRecord for MutantResult {
+    fn operator(&self) -> &str {
+        &self.mutant.operator
+    }
 
-impl OutcomeCounts {
-    fn record(&mut self, outcome: Outcome) {
-        self.generated += 1;
-        match outcome {
-            Outcome::Killed => self.killed += 1,
-            Outcome::Survived => self.survived += 1,
-            Outcome::Unviable => self.unviable += 1,
-            Outcome::Timeout => self.timeout += 1,
-        }
+    fn file(&self) -> String {
+        normalized_report_path(&self.mutant.file)
+    }
+
+    fn function(&self) -> Option<&str> {
+        self.mutant.function.as_deref()
+    }
+
+    fn outcome(&self) -> Outcome {
+        self.outcome
     }
 }
 
-fn summary_by_operator(results: &[MutantResult]) -> BTreeMap<String, OutcomeCounts> {
-    let mut summary: BTreeMap<String, OutcomeCounts> = BTreeMap::new();
-    for result in results {
-        summary
-            .entry(result.mutant.operator.clone())
-            .or_default()
-            .record(result.outcome.clone());
-    }
-    summary
-}
-
-fn summary_by_file(results: &[MutantResult]) -> BTreeMap<String, OutcomeCounts> {
-    let mut summary: BTreeMap<String, OutcomeCounts> = BTreeMap::new();
-    for result in results {
-        summary
-            .entry(result.mutant.file.to_string_lossy().replace('\\', "/"))
-            .or_default()
-            .record(result.outcome.clone());
-    }
-    summary
-}
-
-fn summary_by_function(results: &[MutantResult]) -> BTreeMap<String, OutcomeCounts> {
-    let mut summary: BTreeMap<String, OutcomeCounts> = BTreeMap::new();
-    for result in results {
-        if let Some(function) = result.mutant.function.as_ref() {
-            summary
-                .entry(function.clone())
-                .or_default()
-                .record(result.outcome.clone());
-        }
-    }
-    summary
-}
-
-const JSON_SCHEMA_VERSION: u32 = 1;
-
-#[derive(Serialize)]
-struct ListReport<'a> {
-    schema_version: u32,
-    mutants: &'a [Mutant],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    metadata: Option<SelectionMetadata>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    suppression: Option<SuppressionSummary<'a>>,
-}
-
-#[derive(Serialize)]
-struct SuppressionSummary<'a> {
-    count: usize,
-    details: &'a [SuppressedMutant],
-}
-
-#[derive(Serialize)]
-struct TestReport<'a> {
-    schema_version: u32,
-    results: &'a [MutantResult],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    metadata: Option<&'a RunMetadata>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    suppression: Option<SuppressionSummary<'a>>,
-    by_operator: BTreeMap<String, OutcomeCounts>,
-    by_file: BTreeMap<String, OutcomeCounts>,
-    by_function: BTreeMap<String, OutcomeCounts>,
-}
+type ListReport<'a> = report::JsonListReport<'a, Mutant, SelectionMetadata, SuppressedMutant>;
+type TestReport<'a> = report::JsonTestReport<'a, MutantResult, RunMetadata, SuppressedMutant>;
+type SuppressionSummary<'a> = report::JsonSuppression<'a, SuppressedMutant>;
 
 #[derive(Clone, Debug, Serialize)]
 struct SelectionMetadata {
@@ -584,6 +436,8 @@ struct SelectionMetadata {
     function_filter: Option<String>,
     shard_index: Option<usize>,
     shard_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampling: Option<SamplingMetadata>,
 }
 
 impl SelectionMetadata {
@@ -592,11 +446,13 @@ impl SelectionMetadata {
         file_filter: Option<&str>,
         function_filter: Option<&str>,
         shard: Option<Shard>,
+        sampling: Option<SamplingMetadata>,
     ) -> Option<Self> {
         if operator_filter.is_none()
             && file_filter.is_none()
             && function_filter.is_none()
             && shard.is_none()
+            && sampling.is_none()
         {
             return None;
         }
@@ -606,6 +462,7 @@ impl SelectionMetadata {
             function_filter: function_filter.map(str::to_owned),
             shard_index: shard.map(|value| value.index),
             shard_total: shard.map(|value| value.total),
+            sampling,
         })
     }
 }
@@ -622,6 +479,8 @@ struct RunMetadata {
     function_filter: Option<String>,
     shard_index: Option<usize>,
     shard_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampling: Option<SamplingMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scratch_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -648,6 +507,7 @@ impl RunMetadata {
             function_filter: function_filter.map(str::to_owned),
             shard_index: shard.map(|value| value.index),
             shard_total: shard.map(|value| value.total),
+            sampling: None,
             scratch_dir: None,
             timing: None,
         }
@@ -696,6 +556,8 @@ struct ResultCacheIdentity {
     test_dir: Option<String>,
     exclude_globs: Vec<String>,
     shard: Option<String>,
+    #[serde(default)]
+    sample: Option<String>,
     changed_file: Vec<String>,
     diff_base: Option<String>,
     changed_functions: bool,
@@ -1159,175 +1021,9 @@ fn validate_and_isolate_cache(
     Ok(())
 }
 
-#[derive(Clone, Debug)]
-struct WorkspacePackage {
-    name: String,
-    package_dir: PathBuf,
-}
-
-fn discover_workspace_packages(root: &Path) -> Result<Vec<WorkspacePackage>> {
-    let manifest_path = root.join("Cargo.toml");
-    if !manifest_path.exists() {
-        return Ok(Vec::new());
-    }
-
-    let output = Command::new("cargo")
-        .args([
-            "metadata",
-            "--no-deps",
-            "--format-version",
-            "1",
-            "--manifest-path",
-        ])
-        .arg(&manifest_path)
-        .current_dir(root)
-        .output();
-
-    if let Ok(output) = output {
-        if output.status.success() {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
-                if let Some(packages) = val.get("packages").and_then(|p| p.as_array()) {
-                    let mut result = Vec::new();
-                    for pkg in packages {
-                        if let (Some(name), Some(manifest)) = (
-                            pkg.get("name").and_then(|n| n.as_str()),
-                            pkg.get("manifest_path").and_then(|m| m.as_str()),
-                        ) {
-                            let manifest_buf = PathBuf::from(manifest);
-                            let pkg_dir = manifest_buf.parent().unwrap_or(root).to_path_buf();
-                            result.push(WorkspacePackage {
-                                name: name.to_string(),
-                                package_dir: pkg_dir,
-                            });
-                        }
-                    }
-                    if !result.is_empty() {
-                        return Ok(result);
-                    }
-                }
-            }
-        }
-    }
-
-    // Fallback: parse manifest directly
-    let mut packages = Vec::new();
-    let content = fs::read_to_string(&manifest_path).unwrap_or_default();
-    if let Some(name) = parse_package_name_from_toml(&content) {
-        packages.push(WorkspacePackage {
-            name,
-            package_dir: root.to_path_buf(),
-        });
-    }
-
-    // Also look for workspace members if [workspace]
-    if let Some(members) = parse_workspace_members_from_toml(&content) {
-        for member in members {
-            let member_dir = root.join(&member);
-            let member_manifest = member_dir.join("Cargo.toml");
-            if member_manifest.exists() {
-                if let Ok(member_content) = fs::read_to_string(&member_manifest) {
-                    if let Some(name) = parse_package_name_from_toml(&member_content) {
-                        packages.push(WorkspacePackage {
-                            name,
-                            package_dir: member_dir,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(packages)
-}
-
-fn parse_package_name_from_toml(content: &str) -> Option<String> {
-    let mut in_package = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_package = trimmed == "[package]";
-            continue;
-        }
-        if in_package && trimmed.starts_with("name") {
-            if let Some((_, val)) = trimmed.split_once('=') {
-                return Some(val.trim().trim_matches('"').trim_matches('\'').to_string());
-            }
-        }
-    }
-    None
-}
-
-fn parse_workspace_members_from_toml(content: &str) -> Option<Vec<String>> {
-    let mut in_workspace = false;
-    let mut in_members = false;
-    let mut members = Vec::new();
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_workspace = trimmed == "[workspace]";
-            in_members = false;
-            continue;
-        }
-        if in_workspace && trimmed.starts_with("members") {
-            if let Some((_, val)) = trimmed.split_once('=') {
-                let val = val.trim();
-                if val.starts_with('[') {
-                    in_members = true;
-                }
-            }
-        }
-        if in_members {
-            for part in trimmed.split(',') {
-                let clean = part
-                    .trim()
-                    .trim_matches('[')
-                    .trim_matches(']')
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('\'');
-                if !clean.is_empty() {
-                    members.push(clean.to_string());
-                }
-            }
-            if trimmed.ends_with(']') {
-                in_members = false;
-            }
-        }
-    }
-
-    if members.is_empty() {
-        None
-    } else {
-        Some(members)
-    }
-}
-
-fn resolve_package_filter(root: &Path, selected: &[String]) -> Result<Option<Vec<PathBuf>>> {
-    if selected.is_empty() {
-        return Ok(None);
-    }
-
-    let all_packages = discover_workspace_packages(root)?;
-    let mut selected_dirs = Vec::new();
-    for name in selected {
-        if let Some(pkg) = all_packages.iter().find(|p| &p.name == name) {
-            let canonical = pkg
-                .package_dir
-                .canonicalize()
-                .unwrap_or_else(|_| pkg.package_dir.clone());
-            selected_dirs.push(canonical);
-        } else {
-            bail!("package `{}` not found in workspace", name);
-        }
-    }
-
-    Ok(Some(selected_dirs))
-}
-
 fn list_report(mutants: &[Mutant], metadata: Option<SelectionMetadata>) -> ListReport<'_> {
     ListReport {
-        schema_version: JSON_SCHEMA_VERSION,
+        schema_version: REPORT_SCHEMA_VERSION,
         mutants,
         metadata,
         suppression: None,
@@ -1336,13 +1032,13 @@ fn list_report(mutants: &[Mutant], metadata: Option<SelectionMetadata>) -> ListR
 
 fn test_report(results: &[MutantResult]) -> TestReport<'_> {
     TestReport {
-        schema_version: JSON_SCHEMA_VERSION,
+        schema_version: REPORT_SCHEMA_VERSION,
         results,
         metadata: None,
         suppression: None,
-        by_operator: summary_by_operator(results),
-        by_file: summary_by_file(results),
-        by_function: summary_by_function(results),
+        by_operator: Some(summary_by_operator(results)),
+        by_file: Some(summary_by_file(results)),
+        by_function: Some(summary_by_function(results)),
     }
 }
 
@@ -2956,20 +2652,7 @@ fn parse_duration(value: &str) -> std::result::Result<u64, String> {
 
 fn ensure_min_score(results: &[MutantResult], minimum: Option<f64>) -> Result<()> {
     if let Some(minimum) = minimum {
-        let killed = results
-            .iter()
-            .filter(|r| matches!(r.outcome, Outcome::Killed))
-            .count();
-        let survived = results
-            .iter()
-            .filter(|r| matches!(r.outcome, Outcome::Survived))
-            .count();
-        let viable = killed + survived;
-        let actual = if viable == 0 {
-            0.0
-        } else {
-            killed as f64 * 100.0 / viable as f64
-        };
+        let actual = OutcomeCounts::tally(results).score();
         if actual < minimum {
             return Err(ScoreThresholdFailure { actual, minimum }.into());
         }
@@ -2983,6 +2666,7 @@ struct SelectionFilters<'a> {
     operator: Option<&'a str>,
     exclude_globs: Vec<String>,
     shard: Option<Shard>,
+    sample: Option<SampleSpec>,
     file: Option<&'a str>,
     function: Option<&'a str>,
     changed_file: &'a [PathBuf],
@@ -3032,7 +2716,7 @@ impl SelectionFilters<'_> {
         root: &Path,
         stats: DiscoveryStats,
         after_discovery: usize,
-        after_changed: usize,
+        before_sharding: usize,
     ) -> diagnostics::EmptySelection {
         let discovery_filters = self.discovery_filters();
         let changed_filters = self.changed_filters();
@@ -3041,6 +2725,10 @@ impl SelectionFilters<'_> {
             .map(|value| format!("--shard {}/{}", value.index, value.total));
         let mut filters = discovery_filters.clone();
         filters.extend(changed_filters.iter().cloned());
+        filters.extend(
+            self.sample
+                .map(|value| format!("--sample {} --sample-seed {}", value.count, value.seed)),
+        );
         filters.extend(shard.iter().cloned());
         diagnostics::EmptySelection {
             root: root.to_path_buf(),
@@ -3052,7 +2740,9 @@ impl SelectionFilters<'_> {
             unparsable_files: stats.unparsable_files,
             candidates: stats.candidates,
             after_discovery,
-            after_changed,
+            // A sample is empty only when its population is, so this count
+            // still identifies an empty changed-code selection.
+            after_changed: before_sharding,
         }
     }
 }
@@ -3089,6 +2779,8 @@ fn run() -> Result<()> {
             operator,
             exclude_path,
             shard,
+            sample,
+            sample_seed,
             file,
             function,
             changed_file,
@@ -3098,10 +2790,11 @@ fn run() -> Result<()> {
             count_only,
             output,
         } => {
+            let sample = SampleSpec::from_options(sample, sample_seed);
             let root = path
                 .canonicalize()
                 .with_context(|| format!("cannot resolve {}", path.display()))?;
-            let package_dirs = resolve_package_filter(&root, &package)?;
+            let package_dirs = PackageSelection::new(&root, &package).resolve()?;
             let selection_filters = SelectionFilters {
                 package: &package,
                 operator: operator.as_deref(),
@@ -3110,6 +2803,7 @@ fn run() -> Result<()> {
                     .map(|glob| glob.glob().to_string())
                     .collect(),
                 shard,
+                sample,
                 file: file.as_deref(),
                 function: function.as_deref(),
                 changed_file: &changed_file,
@@ -3136,14 +2830,15 @@ fn run() -> Result<()> {
                 diff_base.as_deref(),
                 changed_functions,
             )?;
-            let after_changed = mutants.len();
+            let (mutants, sampling) = select_sample(mutants, sample);
+            let before_sharding = mutants.len();
             let mutants = select_shard(mutants, shard);
             if mutants.is_empty() {
                 diagnostics::report_empty_selection(&selection_filters.empty_selection(
                     &root,
                     stats,
                     after_discovery,
-                    after_changed,
+                    before_sharding,
                 ));
             }
             let mut report = report_writer(output.as_deref())?;
@@ -3165,12 +2860,16 @@ fn run() -> Result<()> {
                                 file.as_deref(),
                                 function.as_deref(),
                                 shard,
+                                sampling,
                             ),
                         )
                     })?
                 )?;
             } else {
                 print_mutants(&mut report, &mutants)?;
+                if let Some(sampling) = &sampling {
+                    writeln!(report, "Sample: {}", sampling.summary())?;
+                }
                 print_suppression_summary(&mut report, &suppressed)?;
             }
         }
@@ -3180,6 +2879,8 @@ fn run() -> Result<()> {
             operator,
             exclude_path,
             shard,
+            sample,
+            sample_seed,
             file,
             function,
             changed_file,
@@ -3210,6 +2911,7 @@ fn run() -> Result<()> {
             no_cache,
             clear_cache,
         } => {
+            let sample = SampleSpec::from_options(sample, sample_seed);
             let baseline_timeout_source = if test_timeout.is_some() {
                 "--test-timeout"
             } else {
@@ -3243,7 +2945,7 @@ fn run() -> Result<()> {
             }
 
             let discovery_started = Instant::now();
-            let package_dirs = resolve_package_filter(&root, &package)?;
+            let package_dirs = PackageSelection::new(&root, &package).resolve()?;
             let exclude_globs = exclude_path
                 .iter()
                 .map(|glob| glob.glob().to_string())
@@ -3253,6 +2955,7 @@ fn run() -> Result<()> {
                 operator: operator.as_deref(),
                 exclude_globs: exclude_globs.clone(),
                 shard,
+                sample,
                 file: file.as_deref(),
                 function: function.as_deref(),
                 changed_file: &changed_file,
@@ -3279,8 +2982,10 @@ fn run() -> Result<()> {
                 diff_base.as_deref(),
                 changed_functions,
             )?;
-            let after_changed = mutants.len();
+            let (mutants, sampling) = select_sample(mutants, sample);
+            let before_sharding = mutants.len();
             let mutants = select_shard(mutants, shard);
+            metadata.sampling = sampling;
             let discovery_ms = duration_ms(discovery_started.elapsed());
             if timing {
                 metadata.timing = Some(RunTiming {
@@ -3293,7 +2998,7 @@ fn run() -> Result<()> {
                     &root,
                     stats,
                     after_discovery,
-                    after_changed,
+                    before_sharding,
                 ));
             }
             if !mutants.is_empty() && runner == Runner::Nextest {
@@ -3314,11 +3019,11 @@ fn run() -> Result<()> {
                         })?
                     )?;
                 } else if markdown {
-                    print_markdown_report(&mut report, &[])?;
+                    print_markdown_report(&mut report, &[], metadata.sampling.as_ref())?;
                 } else if html {
-                    print_html_report(&mut report, &[])?;
+                    print_html_report(&mut report, &[], metadata.sampling.as_ref())?;
                 } else if sarif {
-                    print_sarif_report(&mut report, &[])?;
+                    print_sarif_report(&mut report, &[], metadata.sampling.as_ref())?;
                 } else {
                     if let Some(run_timing) = metadata.timing {
                         writeln!(
@@ -3336,7 +3041,7 @@ fn run() -> Result<()> {
                     print_github_annotations(&mut std::io::stderr(), &[])?;
                 }
                 if github_summary {
-                    append_github_summary(&[])?;
+                    append_github_summary(&[], metadata.sampling.as_ref())?;
                 }
                 ensure_min_score(&[], min_score)?;
                 return Ok(());
@@ -3379,6 +3084,7 @@ fn run() -> Result<()> {
                 test_dir: test_dir.as_ref().map(|dir| dir.display().to_string()),
                 exclude_globs,
                 shard: shard.map(|value| format!("{}/{}", value.index, value.total)),
+                sample: sample.map(|value| format!("{}@{}", value.count, value.seed)),
                 changed_file: changed_file
                     .iter()
                     .map(|path| path.display().to_string())
@@ -3517,7 +3223,7 @@ fn run() -> Result<()> {
                             mutant.description
                         )?;
                     }
-                    outcome_slots[index] = Some(completed.outcome.clone());
+                    outcome_slots[index] = Some(completed.outcome);
                 } else if cache_enabled {
                     if let Some(completed) = result_cache.find(mutant) {
                         cache_hits += 1;
@@ -3532,7 +3238,7 @@ fn run() -> Result<()> {
                                 mutant.description
                             )?;
                         }
-                        outcome_slots[index] = Some(completed.outcome.clone());
+                        outcome_slots[index] = Some(completed.outcome);
                     } else {
                         cache_misses += 1;
                         if text_progress {
@@ -3578,10 +3284,10 @@ fn run() -> Result<()> {
                             mutant.description
                         )?;
                     }
-                    progress.record_completed(mutant, outcome.clone());
+                    progress.record_completed(mutant, *outcome);
                     save_progress_atomic(&progress_path, &progress)?;
                     if cache_enabled {
-                        result_cache.record(mutant, outcome.clone());
+                        result_cache.record(mutant, *outcome);
                         save_result_cache(&cache_file, &mut result_cache)?;
                     }
                     Ok(())
@@ -3651,11 +3357,11 @@ fn run() -> Result<()> {
                     })?
                 )?;
             } else if markdown {
-                print_markdown_report(&mut report, &results)?;
+                print_markdown_report(&mut report, &results, metadata.sampling.as_ref())?;
             } else if html {
-                print_html_report(&mut report, &results)?;
+                print_html_report(&mut report, &results, metadata.sampling.as_ref())?;
             } else if sarif {
-                print_sarif_report(&mut report, &results)?;
+                print_sarif_report(&mut report, &results, metadata.sampling.as_ref())?;
             } else {
                 if let Some(run_timing) = metadata.timing {
                     writeln!(
@@ -3668,7 +3374,7 @@ fn run() -> Result<()> {
                         run_timing.test_ms
                     )?;
                 }
-                print_summary(&mut report, &results)?;
+                print_summary(&mut report, &results, metadata.sampling.as_ref())?;
                 print_suppression_summary(&mut report, &suppressed)?;
             }
             if !suppressed.is_empty() && (markdown || html || sarif) {
@@ -3678,7 +3384,7 @@ fn run() -> Result<()> {
                 print_github_annotations(&mut std::io::stderr(), &results)?;
             }
             if github_summary {
-                append_github_summary(&results)?;
+                append_github_summary(&results, metadata.sampling.as_ref())?;
             }
             ensure_min_score(&results, min_score)?;
         }
@@ -4101,7 +3807,7 @@ fn load_benchmark_manifest(path: &Path) -> Result<BenchmarkManifest> {
             bail!("{location}.test_command must not be empty");
         }
         if let Some(operator) = target.operator.as_deref() {
-            if !BUILTIN_OPERATORS.iter().any(|(id, _)| *id == operator) {
+            if !operators::is_builtin(operator) {
                 bail!("{location}.operator is not a built-in operator: {operator}");
             }
         }
@@ -4562,7 +4268,7 @@ fn run_benchmark_matrix(
                 target.id
             )
         })?;
-        if report.schema_version != JSON_SCHEMA_VERSION {
+        if report.schema_version != REPORT_SCHEMA_VERSION {
             bail!(
                 "benchmark target {} emitted unsupported JSON schema_version {}",
                 target.id,
@@ -4996,7 +4702,10 @@ fn print_platform_report(report: &mut dyn Write, policy: &PlatformReport) -> Res
     Ok(())
 }
 
-fn append_github_summary(results: &[MutantResult]) -> Result<()> {
+fn append_github_summary(
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+) -> Result<()> {
     let Some(path) = env::var_os("GITHUB_STEP_SUMMARY").filter(|value| !value.is_empty()) else {
         // An explicit opt-in remains safe for local runs and non-GitHub CI.
         return Ok(());
@@ -5007,7 +4716,7 @@ fn append_github_summary(results: &[MutantResult]) -> Result<()> {
         .append(true)
         .open(&path)
         .with_context(|| format!("cannot append GitHub job summary at {}", path.display()))?;
-    print_markdown_report(&mut summary, results)?;
+    print_markdown_report(&mut summary, results, sampling)?;
     Ok(())
 }
 
@@ -7245,71 +6954,34 @@ fn print_suppression_summary(
     Ok(())
 }
 
-fn print_summary(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
+fn print_summary(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+) -> Result<()> {
     print_report_banner(report)?;
-    let killed = results
-        .iter()
-        .filter(|result| matches!(result.outcome, Outcome::Killed))
-        .count();
-    let survived = results
-        .iter()
-        .filter(|result| matches!(result.outcome, Outcome::Survived))
-        .count();
-    let unviable = results
-        .iter()
-        .filter(|result| matches!(result.outcome, Outcome::Unviable))
-        .count();
-    let timeout = results
-        .iter()
-        .filter(|result| matches!(result.outcome, Outcome::Timeout))
-        .count();
-    let viable = killed + survived;
-    let score = if viable == 0 {
-        0.0
-    } else {
-        killed as f64 * 100.0 / viable as f64
-    };
+    let counts = OutcomeCounts::tally(results);
 
     writeln!(report, "\nSummary")?;
-    writeln!(report, "  Generated : {}", results.len())?;
-    writeln!(report, "  Killed    : {}", killed)?;
-    writeln!(report, "  Survived  : {}", survived)?;
-    writeln!(report, "  Unviable  : {}", unviable)?;
-    writeln!(report, "  Timeout   : {}", timeout)?;
-    writeln!(report, "  Score     : {:.1}%", score)?;
+    writeln!(report, "  Generated : {}", counts.generated)?;
+    writeln!(report, "  Killed    : {}", counts.killed)?;
+    writeln!(report, "  Survived  : {}", counts.survived)?;
+    writeln!(report, "  Unviable  : {}", counts.unviable)?;
+    writeln!(report, "  Timeout   : {}", counts.timeout)?;
+    writeln!(report, "  Score     : {:.1}%", counts.score())?;
+    if let Some(sampling) = sampling {
+        writeln!(report, "  Sample    : {}", sampling.summary())?;
+    }
     Ok(())
 }
 
-fn escape_html(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
-fn print_html_report(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
-    use std::collections::BTreeMap;
-
-    let mut counts = [0usize; 4];
-    let mut by_operator: BTreeMap<&str, [usize; 4]> = BTreeMap::new();
-    for result in results {
-        let index = match result.outcome {
-            Outcome::Killed => 0,
-            Outcome::Survived => 1,
-            Outcome::Unviable => 2,
-            Outcome::Timeout => 3,
-        };
-        counts[index] += 1;
-        by_operator.entry(&result.mutant.operator).or_default()[index] += 1;
-    }
-    let viable = counts[0] + counts[1];
-    let score = if viable == 0 {
-        0.0
-    } else {
-        counts[0] as f64 * 100.0 / viable as f64
-    };
+fn print_html_report(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+) -> Result<()> {
+    let counts = OutcomeCounts::tally(results);
+    let (score, viable) = (counts.score(), counts.viable());
     report.write_all(r#"<!doctype html>
 <html lang="en">
 <head>
@@ -7336,28 +7008,35 @@ small { color: #516577; }
 "#.as_bytes())?;
     for (name, count) in [
         ("Generated", results.len()),
-        ("Killed", counts[0]),
-        ("Survived", counts[1]),
-        ("Unviable", counts[2]),
-        ("Timeout", counts[3]),
+        ("Killed", counts.killed),
+        ("Survived", counts.survived),
+        ("Unviable", counts.unviable),
+        ("Timeout", counts.timeout),
     ] {
         writeln!(report, "<tr><td>{name}</td><td>{count}</td></tr>")?;
     }
     writeln!(
         report,
         "</tbody></table><p><strong>Semantic score: {score:.1}%</strong> ({}/{viable} viable mutants killed).</p></section>",
-        counts[0]
+        counts.killed
     )?;
+    if let Some(sampling) = sampling {
+        writeln!(
+            report,
+            "<section><h2>Sampled run</h2><p>{}</p></section>",
+            escape_html(&sampling.summary())
+        )?;
+    }
     writeln!(report, "<section><h2>By operator</h2><table><thead><tr><th>Operator</th><th>Killed</th><th>Survived</th><th>Unviable</th><th>Timeout</th></tr></thead><tbody>")?;
-    for (operator, values) in by_operator {
+    for (operator, values) in summary_by_operator(results) {
         writeln!(
             report,
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            escape_html(operator),
-            values[0],
-            values[1],
-            values[2],
-            values[3]
+            escape_html(&operator),
+            values.killed,
+            values.survived,
+            values.unviable,
+            values.timeout
         )?;
     }
     writeln!(
@@ -7398,29 +7077,20 @@ small { color: #516577; }
     Ok(())
 }
 
-fn print_markdown_report(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
-    let killed = results
-        .iter()
-        .filter(|r| matches!(r.outcome, Outcome::Killed))
-        .count();
-    let survived = results
-        .iter()
-        .filter(|r| matches!(r.outcome, Outcome::Survived))
-        .count();
-    let unviable = results
-        .iter()
-        .filter(|r| matches!(r.outcome, Outcome::Unviable))
-        .count();
-    let timeout = results
-        .iter()
-        .filter(|r| matches!(r.outcome, Outcome::Timeout))
-        .count();
-    let viable = killed + survived;
-    let score = if viable == 0 {
-        0.0
-    } else {
-        100.0 * killed as f64 / viable as f64
-    };
+fn print_markdown_report(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+) -> Result<()> {
+    let counts = OutcomeCounts::tally(results);
+    let (score, viable) = (counts.score(), counts.viable());
+    let OutcomeCounts {
+        killed,
+        survived,
+        unviable,
+        timeout,
+        ..
+    } = counts;
 
     writeln!(report, "# Soro Mutants Report\n")?;
     writeln!(
@@ -7443,6 +7113,9 @@ fn print_markdown_report(report: &mut dyn Write, results: &[MutantResult]) -> Re
         report,
         "\n**Semantic score: {score:.1}%** ({killed}/{viable} viable mutants killed).\n"
     )?;
+    if let Some(sampling) = sampling {
+        writeln!(report, "> **Sampled run:** {}\n", sampling.summary())?;
+    }
 
     for (heading, label, count) in [
         ("Survived", "SURVIVED", survived),
@@ -7576,7 +7249,11 @@ fn print_github_annotations(report: &mut dyn Write, results: &[MutantResult]) ->
     Ok(())
 }
 
-fn print_sarif_report(report: &mut dyn Write, results: &[MutantResult]) -> Result<()> {
+fn print_sarif_report(
+    report: &mut dyn Write,
+    results: &[MutantResult],
+    sampling: Option<&SamplingMetadata>,
+) -> Result<()> {
     use std::collections::BTreeMap;
 
     // Surviving mutants expose test gaps, not confirmed security vulnerabilities.
@@ -7587,11 +7264,8 @@ fn print_sarif_report(report: &mut dyn Write, results: &[MutantResult]) -> Resul
     let mut rules = BTreeMap::new();
     for result in &survivors {
         let operator = result.mutant.operator.as_str();
-        let description = BUILTIN_OPERATORS
-            .iter()
-            .find(|(id, _)| *id == operator)
-            .map(|(_, description)| *description)
-            .unwrap_or(result.mutant.description.as_str());
+        let description =
+            operators::description(operator).unwrap_or(result.mutant.description.as_str());
         rules.insert(
             operator,
             serde_json::json!({
@@ -7644,7 +7318,7 @@ fn print_sarif_report(report: &mut dyn Write, results: &[MutantResult]) -> Resul
         })
         .collect();
 
-    let sarif = serde_json::json!({
+    let mut sarif = serde_json::json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
@@ -7658,17 +7332,15 @@ fn print_sarif_report(report: &mut dyn Write, results: &[MutantResult]) -> Resul
             "results": findings
         }]
     });
+    if let Some(sampling) = sampling {
+        sarif["runs"][0]["properties"] = serde_json::json!({ "sampling": sampling });
+    }
     writeln!(report, "{}", serde_json::to_string_pretty(&sarif)?)?;
     Ok(())
 }
 
 fn outcome_label(outcome: &Outcome) -> &'static str {
-    match outcome {
-        Outcome::Killed => "KILLED",
-        Outcome::Survived => "SURVIVED",
-        Outcome::Unviable => "UNVIABLE",
-        Outcome::Timeout => "TIMEOUT",
-    }
+    outcome.as_str()
 }
 
 #[cfg(test)]
@@ -8165,7 +7837,7 @@ mod tests {
             timing: None,
         }];
         let mut output = Vec::new();
-        print_html_report(&mut output, &results).unwrap();
+        print_html_report(&mut output, &results, None).unwrap();
         let html = String::from_utf8(output).unwrap();
         assert!(!html.contains("<script>"));
         assert!(!html.contains("<img"));

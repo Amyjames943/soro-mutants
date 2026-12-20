@@ -501,6 +501,29 @@ Results are classified as:
 
 A surviving mutant is **not automatically a vulnerability**. It means the configured tests did not distinguish the mutant from the original program and needs human review.
 
+### Sample mutants for exploratory runs
+
+Use `--sample COUNT` with `--sample-seed SEED` to try a fixed number of mutants
+from a large project:
+
+```bash
+cargo soro-mutants list /path/to/project --sample 20 --sample-seed 42
+cargo soro-mutants test /path/to/project --sample 20 --sample-seed 42 --json
+```
+
+Sampling is off by default and the two options must be used together; `COUNT` must
+be at least 1 and `SEED` is an unsigned 64-bit integer. Identical source, filters,
+count, and seed always select the same mutants. They keep their original IDs and
+order. If fewer than `COUNT` mutants match, all of them are selected.
+
+Sampling runs after every filter and before `--shard`, so the shards of a sampled
+run together cover exactly one sample. Use the same count and seed in every shard.
+
+**A sampled score is not full coverage.** It describes only the sampled mutants, and
+`--min-score` checks only that score. Every run prints the sample size on stderr, and
+text, Markdown, HTML, SARIF, and JSON reports record it. Changing the source or
+filters can change the sample. Do not use sampling as a release gate.
+
 ## Proof-of-concept result
 
 The controlled fixtures demonstrate the intended behavior:

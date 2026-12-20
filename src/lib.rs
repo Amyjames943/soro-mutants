@@ -2,8 +2,11 @@
 
 pub mod command;
 pub mod filters;
+pub mod operators;
 pub mod parser;
 pub mod report;
+pub mod sampling;
+pub mod workspace;
 
 pub mod extension {
     pub mod v1 {
