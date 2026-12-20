@@ -6,6 +6,8 @@ mod sdk_reexports;
 
 use anyhow::{bail, Context, Result};
 use cargo_soro_mutants::report;
+use clap::builder::{PossibleValue, TypedValueParser};
+use clap::error::ErrorKind;
 use clap::{ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use globset::{GlobSet, GlobSetBuilder};
@@ -31,7 +33,39 @@ use wait_timeout::ChildExt;
 use walkdir::{DirEntry, WalkDir};
 
 mod filters;
-use filters::{parse_exclude_glob, parse_file_filter, parse_function_filter, Shard};
+use filters::{
+    parse_exclude_glob, parse_file_filter, parse_function_filter, parse_operator, Shard,
+    KNOWN_OPERATOR_IDS,
+};
+
+/// Clap parser that accepts registry operator IDs and reports nearest matches.
+#[derive(Clone)]
+struct OperatorValueParser;
+
+impl TypedValueParser for OperatorValueParser {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        _cmd: &clap::Command,
+        _arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        let value = value.to_str().ok_or_else(|| {
+            clap::Error::raw(ErrorKind::InvalidUtf8, "operator ID must be valid UTF-8")
+        })?;
+        parse_operator(value).map_err(|message| clap::Error::raw(ErrorKind::ValueValidation, message))
+    }
+
+    fn possible_values(&self) -> Option<Box<dyn Iterator<Item = PossibleValue> + '_>> {
+        Some(Box::new(
+            KNOWN_OPERATOR_IDS
+                .iter()
+                .copied()
+                .map(PossibleValue::new),
+        ))
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "cargo-soro-mutants")]
@@ -136,6 +170,13 @@ enum Runner {
     Nextest,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum DiagnosticsFormat {
+    #[default]
+    Human,
+    Json,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Discover semantic mutants without executing them.
@@ -147,11 +188,7 @@ enum Commands {
         #[arg(short = 'p', long = "package", value_name = "SPEC")]
         package: Vec<String>,
         /// Only list mutants produced by this operator ID, such as AUTH-001.
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new([
-            "AUTH-001", "AUTH-002", "AUTH-003", "AUTH-004", "AUTH-005", "AUTH-006", "AUTH-007",
-            "CALL-001", "CALL-002", "CALL-003", "EVENT-001", "EVENT-002", "EVENT-003", "EVENT-004", "EVENT-005",
-            "STORAGE-001", "TOKEN-001", "TOKEN-002", "TOKEN-003", "TOKEN-004", "TTL-001", "TTL-002", "TTL-003",
-        ]))]
+        #[arg(long, value_parser = OperatorValueParser)]
         operator: Option<String>,
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
@@ -183,6 +220,9 @@ enum Commands {
         /// Write the selected text, count, or JSON report to a file instead of stdout.
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Discovery diagnostic format. `json` writes a machine-readable document to stderr.
+        #[arg(long, value_enum, default_value = "human")]
+        diagnostics: DiagnosticsFormat,
     },
     /// Execute semantic mutants against a Cargo test suite.
     Test {
@@ -193,11 +233,7 @@ enum Commands {
         #[arg(short = 'p', long = "package", value_name = "SPEC")]
         package: Vec<String>,
         /// Only execute mutants produced by this operator ID, such as AUTH-001.
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new([
-            "AUTH-001", "AUTH-002", "AUTH-003", "AUTH-004", "AUTH-005", "AUTH-006", "AUTH-007",
-            "CALL-001", "CALL-002", "CALL-003", "EVENT-001", "EVENT-002", "EVENT-003", "EVENT-004", "EVENT-005",
-            "STORAGE-001", "TOKEN-001", "TOKEN-002", "TOKEN-003", "TOKEN-004", "TTL-001", "TTL-002", "TTL-003",
-        ]))]
+        #[arg(long, value_parser = OperatorValueParser)]
         operator: Option<String>,
         /// Exclude a project-relative file or directory glob (repeatable).
         #[arg(long, value_name = "GLOB", value_parser = parse_exclude_glob)]
@@ -3064,7 +3100,12 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            diagnostics::fatal(&error);
+            if error
+                .downcast_ref::<diagnostics::JsonDiagnosticsEmitted>()
+                .is_none()
+            {
+                diagnostics::fatal(&error);
+            }
             if error.downcast_ref::<BaselineFailure>().is_some() {
                 std::process::ExitCode::from(3)
             } else if error.downcast_ref::<ScoreThresholdFailure>().is_some() {
@@ -3100,81 +3141,104 @@ fn run() -> Result<()> {
             json,
             count_only,
             output,
+            diagnostics: diagnostic_format,
         } => {
-            let root = path
-                .canonicalize()
-                .with_context(|| format!("cannot resolve {}", path.display()))?;
-            let package_dirs = resolve_package_filter(&root, &package)?;
-            let selection_filters = SelectionFilters {
-                package: &package,
-                operator: operator.as_deref(),
-                exclude_globs: exclude_path
-                    .iter()
-                    .map(|glob| glob.glob().to_string())
-                    .collect(),
-                shard,
-                file: file.as_deref(),
-                function: function.as_deref(),
-                changed_file: &changed_file,
-                diff_base: diff_base.as_deref(),
-                changed_functions,
-            };
-            let Discovery {
-                mutants,
-                suppressed,
-                stats,
-            } = discover_mutants_detailed(
-                &root,
-                package_dirs.as_deref(),
-                operator.as_deref(),
-                file.as_deref(),
-                function.as_deref(),
-                &exclusion_set(exclude_path)?,
-            )?;
-            let after_discovery = mutants.len();
-            let mutants = filter_changed_mutants(
-                &root,
-                mutants,
-                &changed_file,
-                diff_base.as_deref(),
-                changed_functions,
-            )?;
-            let after_changed = mutants.len();
-            let mutants = select_shard(mutants, shard);
-            if mutants.is_empty() {
-                diagnostics::report_empty_selection(&selection_filters.empty_selection(
+            let json_diagnostics = diagnostic_format == DiagnosticsFormat::Json;
+            let requested_path = path.clone();
+            let outcome = (|| -> Result<()> {
+                let root = path
+                    .canonicalize()
+                    .with_context(|| format!("cannot resolve {}", path.display()))?;
+                let package_dirs = resolve_package_filter(&root, &package)?;
+                let selection_filters = SelectionFilters {
+                    package: &package,
+                    operator: operator.as_deref(),
+                    exclude_globs: exclude_path
+                        .iter()
+                        .map(|glob| glob.glob().to_string())
+                        .collect(),
+                    shard,
+                    file: file.as_deref(),
+                    function: function.as_deref(),
+                    changed_file: &changed_file,
+                    diff_base: diff_base.as_deref(),
+                    changed_functions,
+                };
+                let Discovery {
+                    mutants,
+                    suppressed,
+                    stats,
+                } = discover_mutants_detailed(
+                    &root,
+                    package_dirs.as_deref(),
+                    operator.as_deref(),
+                    file.as_deref(),
+                    function.as_deref(),
+                    &exclusion_set(exclude_path)?,
+                )?;
+                let after_discovery = mutants.len();
+                let mutants = filter_changed_mutants(
+                    &root,
+                    mutants,
+                    &changed_file,
+                    diff_base.as_deref(),
+                    changed_functions,
+                )?;
+                let after_changed = mutants.len();
+                let mutants = select_shard(mutants, shard);
+                let selection = selection_filters.empty_selection(
                     &root,
                     stats,
                     after_discovery,
                     after_changed,
-                ));
-            }
-            let mut report = report_writer(output.as_deref())?;
-            if count_only {
-                writeln!(report, "{}", mutants.len())?;
-            } else if json {
-                writeln!(
-                    report,
-                    "{}",
-                    serde_json::to_string_pretty(&ListReport {
-                        suppression: (!suppressed.is_empty()).then_some(SuppressionSummary {
-                            count: suppressed.len(),
-                            details: &suppressed,
-                        }),
-                        ..list_report(
-                            &mutants,
-                            SelectionMetadata::capture(
-                                operator.as_deref(),
-                                file.as_deref(),
-                                function.as_deref(),
-                                shard,
-                            ),
-                        )
-                    })?
-                )?;
-            } else {
-                print_mutants(&mut report, &mutants)?;
-                print_suppression_summary(&mut report, &suppressed)?;
+                );
+                if json_diagnostics {
+                    diagnostics::emit_json_report(&diagnostics::discovery_diagnostics(
+                        &selection,
+                        mutants.is_empty(),
+                    ))?;
+                } else if mutants.is_empty() {
+                    diagnostics::report_empty_selection(&selection);
+                }
+                let mut report = report_writer(output.as_deref())?;
+                if count_only {
+                    writeln!(report, "{}", mutants.len())?;
+                } else if json {
+                    writeln!(
+                        report,
+                        "{}",
+                        serde_json::to_string_pretty(&ListReport {
+                            suppression: (!suppressed.is_empty()).then_some(SuppressionSummary {
+                                count: suppressed.len(),
+                                details: &suppressed,
+                            }),
+                            ..list_report(
+                                &mutants,
+                                SelectionMetadata::capture(
+                                    operator.as_deref(),
+                                    file.as_deref(),
+                                    function.as_deref(),
+                                    shard,
+                                ),
+                            )
+                        })?
+                    )?;
+                } else {
+                    print_mutants(&mut report, &mutants)?;
+                    print_suppression_summary(&mut report, &suppressed)?;
+                }
+                Ok(())
+            })();
+            match outcome {
+                Ok(()) => {}
+                Err(error) if json_diagnostics => {
+                    diagnostics::emit_json_report(&diagnostics::fatal_discovery_diagnostics(
+                        &error,
+                        &requested_path,
+                    ))?;
+                    return Err(diagnostics::JsonDiagnosticsEmitted.into());
+                }
+                Err(error) => return Err(error),
             }
         }
         Commands::Test {

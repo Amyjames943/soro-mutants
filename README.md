@@ -412,7 +412,15 @@ Treat these as command-level statuses, not codes for individual mutant outcomes.
 
 Both `list` and `test` validate `--operator` before accessing the project. IDs are
 case-sensitive: `AUTH-001`, `AUTH-002`, `EVENT-001`, `TOKEN-001`, and `TTL-001`.
-Unknown IDs exit with code 2 and list valid IDs; a valid ID with no matches succeeds.
+Unknown IDs exit with code 2. Close typos such as `AUTH-009` include nearest
+registry IDs; otherwise the error lists the stable valid ID set. Run
+`cargo soro-mutants operators` to discover the current IDs. A valid ID with no
+matches succeeds.
+
+`list --diagnostics json` writes a versioned diagnostic document to stderr while
+keeping the default human-readable notes and warnings unchanged. Each diagnostic
+has a stable `code`, a `message`, and a `path` when a project-relative file is
+relevant. See [JSON output compatibility](docs/json-output.md#discovery-diagnostics).
 
 Exclude generated or vendored sources from discovery with repeatable globs:
 

@@ -59,7 +59,14 @@ fn powershell_completion_registers_commands_and_options() {
             "PowerShell completion should offer the `{command}` command"
         );
     }
-    for option in ["--operator", "--file", "--function", "--json", "--test-command"] {
+    for option in [
+        "--operator",
+        "--file",
+        "--function",
+        "--json",
+        "--diagnostics",
+        "--test-command",
+    ] {
         assert!(
             script.contains(&format!("'{option}'")),
             "PowerShell completion should offer `{option}`"
