@@ -145,6 +145,63 @@ fn direct_dependencies_are_unique_and_referenced() {
     }
 }
 
+/// Parse a dotted numeric version into comparable components.
+fn version_parts(version: &str) -> Vec<u64> {
+    version
+        .split(['.', '-', '+'])
+        .take(3)
+        .map(|part| part.parse().unwrap_or(0))
+        .collect()
+}
+
+#[test]
+fn serde_family_is_patched_and_not_yanked() {
+    // Issue #411: RUSTSEC-2026-0649/0650 need serde_json >= 1.0.157,
+    // RUSTSEC-2026-0659 needs >= 1.0.156; serde* 1.0.229 were yanked.
+    let lock = repo_file("Cargo.lock");
+    let versions = lockfile_duplicate_names(&lock);
+    let serde_json = versions
+        .get("serde_json")
+        .expect("serde_json must be locked");
+    for version in serde_json {
+        assert!(
+            version_parts(version) >= vec![1, 0, 157],
+            "serde_json {version} is affected by RUSTSEC-2026-0649/0650/0659"
+        );
+    }
+    for name in ["serde", "serde_core", "serde_derive"] {
+        if let Some(locked) = versions.get(name) {
+            assert!(
+                !locked.contains("1.0.229"),
+                "{name} 1.0.229 is yanked; lock a non-yanked release"
+            );
+        }
+    }
+
+    let manifest = repo_file("Cargo.toml");
+    assert!(
+        manifest.contains("serde_json = \"1.0.157\""),
+        "Cargo.toml must keep the patched serde_json floor"
+    );
+    assert!(
+        manifest.contains("rust-version = \"1.85\""),
+        "the dependency fix must not change the 1.85 MSRV"
+    );
+}
+
+#[test]
+fn serde_advisories_are_not_suppressed_and_audit_gate_remains() {
+    let audit = repo_file(".cargo/audit.toml");
+    for id in ["RUSTSEC-2026-0649", "RUSTSEC-2026-0650", "RUSTSEC-2026-0659"] {
+        assert!(!audit.contains(id), "{id} must be fixed, not ignored");
+    }
+    assert!(audit.contains("ignore = []"), "{audit}");
+
+    let ci = repo_file(".github/workflows/ci.yml");
+    assert!(ci.contains("dependency-audit"), "{ci}");
+    assert!(ci.contains("cargo audit --file Cargo.lock"), "{ci}");
+}
+
 #[test]
 fn hygiene_policy_is_documented_and_gated_in_ci() {
     let doc = repo_file("docs/dependency-auditing.md");
