@@ -20,7 +20,7 @@ fn workspace_root() -> PathBuf {
 }
 
 /// Map crate name -> distinct versions from a Cargo.lock text.
-fn lockfile_duplicate_names(lock_text: &str) -> BTreeMap<String, BTreeSet<String>> {
+fn lockfile_crate_versions(lock_text: &str) -> BTreeMap<String, BTreeSet<String>> {
     let mut current_name: Option<String> = None;
     let mut versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for line in lock_text.lines() {
@@ -40,6 +40,12 @@ fn lockfile_duplicate_names(lock_text: &str) -> BTreeMap<String, BTreeSet<String
             current_name = None;
         }
     }
+    versions
+}
+
+/// Map crate name -> distinct versions, keeping only duplicated crate names.
+fn lockfile_duplicate_names(lock_text: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut versions = lockfile_crate_versions(lock_text);
     versions.retain(|_, found| found.len() > 1);
     versions
 }
@@ -159,7 +165,7 @@ fn serde_family_is_patched_and_not_yanked() {
     // Issue #411: RUSTSEC-2026-0649/0650 need serde_json >= 1.0.157,
     // RUSTSEC-2026-0659 needs >= 1.0.156; serde* 1.0.229 were yanked.
     let lock = repo_file("Cargo.lock");
-    let versions = lockfile_duplicate_names(&lock);
+    let versions = lockfile_crate_versions(&lock);
     let serde_json = versions
         .get("serde_json")
         .expect("serde_json must be locked");
@@ -170,12 +176,17 @@ fn serde_family_is_patched_and_not_yanked() {
         );
     }
     for name in ["serde", "serde_core", "serde_derive"] {
-        if let Some(locked) = versions.get(name) {
-            assert!(
-                !locked.contains("1.0.229"),
-                "{name} 1.0.229 is yanked; lock a non-yanked release"
-            );
-        }
+        let locked = versions
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} must be locked"));
+        assert!(
+            !locked.contains("1.0.229"),
+            "{name} 1.0.229 is yanked; lock a non-yanked release"
+        );
+        assert!(
+            locked.iter().any(|version| version_parts(version) >= vec![1, 0, 230]),
+            "{name} must resolve to a non-yanked release at least 1.0.230, got {locked:?}"
+        );
     }
 
     let manifest = repo_file("Cargo.toml");
