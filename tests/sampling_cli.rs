@@ -19,10 +19,10 @@ impl Project {
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(root.join("src")).unwrap();
-        let source: String = (0..12)
+        let functions: Vec<String> = (0..12)
             .map(|index| format!("fn f{index}(a: Address) {{ a.require_auth(); }}\n"))
             .collect();
-        fs::write(root.join("src/lib.rs"), source).unwrap();
+        fs::write(root.join("src/lib.rs"), functions.concat()).unwrap();
         Self(root)
     }
 
