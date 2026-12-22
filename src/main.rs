@@ -177,7 +177,7 @@ enum Commands {
         #[arg(long, value_name = "PATH", default_value = "stdin.rs", value_parser = parser::parse_virtual_filename)]
         filename: PathBuf,
         /// Only list mutants produced by this operator ID, such as AUTH-001.
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(BUILTIN_OPERATORS.iter().map(|(id, _)| *id)))]
+        #[arg(long, value_parser = OperatorValueParser)]
         operator: Option<String>,
         /// Only list mutants inside this function.
         #[arg(long, value_parser = parse_function_filter)]
