@@ -7,32 +7,8 @@ use globset::{Glob, GlobBuilder};
 use std::fmt;
 use std::str::FromStr;
 
-/// All known built-in operator IDs in ascending lexicographic order.
-pub const KNOWN_OPERATOR_IDS: &[&str] = &[
-    "AUTH-001",
-    "AUTH-002",
-    "AUTH-003",
-    "AUTH-004",
-    "AUTH-005",
-    "AUTH-006",
-    "AUTH-007",
-    "CALL-001",
-    "CALL-002",
-    "CALL-003",
-    "EVENT-001",
-    "EVENT-002",
-    "EVENT-003",
-    "EVENT-004",
-    "EVENT-005",
-    "STORAGE-001",
-    "TOKEN-001",
-    "TOKEN-002",
-    "TOKEN-003",
-    "TOKEN-004",
-    "TTL-001",
-    "TTL-002",
-    "TTL-003",
-];
+/// Built-in operator IDs, re-exported from the authoritative registry.
+pub use crate::operators::BUILTIN_OPERATOR_IDS as KNOWN_OPERATOR_IDS;
 
 /// Structured error returned when CLI filter parsing fails.
 #[derive(Debug, Clone, PartialEq, Eq)]

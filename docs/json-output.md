@@ -4,7 +4,7 @@ Both `list --json` and `test --json` emit an object with the integer
 `schema_version`, currently `1`. This version describes the JSON contract and is
 independent of the package version. Text output is unchanged.
 
-`list` returns `{"schema_version": 1, "mutants": [...]}` and, when any of `--operator`, `--file`, `--function`, or `--shard` is active, an additive `metadata` object containing the selected filters. Each mutant retains
+`list` returns `{"schema_version": 1, "mutants": [...]}` and, when any of `--operator`, `--file`, `--function`, `--shard`, or `--sample` is active, an additive `metadata` object containing the selected filters. Each mutant retains
 `id`, `operator`, `file`, `function` (a string or null), `span` (`line`, `column`,
 `end_line`, `end_column`), `original`, `replacement`, and `description`.
 Internal byte offsets are not serialized.
@@ -64,6 +64,7 @@ To enable robust client-side deserialization, the following field guarantees app
 | `metadata.function_filter` | `metadata` | Required for test; conditional for list | String or `null` | Active `--function` filter, or `null` when unset. |
 | `metadata.shard_index` | `metadata` | Required for test; conditional for list | Integer or `null` | One-based active shard index, or `null` when `--shard` is unset. |
 | `metadata.shard_total` | `metadata` | Required for test; conditional for list | Integer or `null` | Active shard total, or `null` when `--shard` is unset. |
+| `metadata.sampling` | `metadata` | Optional | Object | Present only with `--sample`. See [Sampling fields](#sampling-fields). |
 | `suppression` | `test --json` root | Optional | Object | Omitted / absent when no mutants are suppressed. Contains `count` (integer) and `details` (array) when present. |
 | `mutant.id` | Mutant object | Required | String | Non-empty deterministic identifier (e.g. `"M0001"`). Never `null`. |
 | `mutant.operator` | Mutant object | Required | String | Non-empty operator code (e.g. `"AUTH-001"`). Never `null`. |
@@ -99,6 +100,20 @@ When a test run matches no mutants, an empty results array is emitted with compl
   }
 }
 ```
+
+## Sampling fields
+
+With `--sample COUNT --sample-seed SEED`, `list` and `test` add `metadata.sampling`. It is absent otherwise.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `seed` | String | Decimal seed. A string, because some JSON consumers round integers above 2^53. |
+| `requested` | Integer | The `--sample` value. |
+| `population` | Integer | Mutants left after all filters, before sampling and sharding. |
+| `selected` | Integer | Mutants kept by the sample, before sharding. |
+| `complete` | Boolean | `true` only when the sample kept the whole population. |
+
+When `complete` is `false`, outcome counts and any score computed from them describe the sample, not full coverage. SARIF output carries the same object at `runs[0].properties.sampling`.
 
 ## Timing fields
 
