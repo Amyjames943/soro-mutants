@@ -3356,7 +3356,7 @@ fn run() -> Result<()> {
                             mutant.description
                         )?;
                     }
-                    outcome_slots[index] = Some(completed.outcome.clone());
+                    outcome_slots[index] = Some(completed.outcome);
                 } else if let Some(result_cache) = &result_cache {
                     if let Some(completed) = result_cache.find(mutant) {
                         cache_hits += 1;
@@ -3421,7 +3421,7 @@ fn run() -> Result<()> {
                     save_progress_atomic(&progress_path, &progress)?;
                     if let Some(result_cache) = &mut result_cache {
                         if is_cacheable(outcome) {
-                            result_cache.record(mutant, outcome.clone());
+                            result_cache.record(mutant, *outcome);
                         }
                         result_cache.save()?;
                     }
