@@ -94,12 +94,7 @@ fn json_diagnostics_are_opt_in_and_include_schema_fields() {
 #[test]
 fn malformed_source_emits_structured_diagnostic() {
     let root = project("broken", "pub fn broken( {\n");
-    let output = cli(&[
-        "list",
-        root.to_str().unwrap(),
-        "--diagnostics",
-        "json",
-    ]);
+    let output = cli(&["list", root.to_str().unwrap(), "--diagnostics", "json"]);
     let _ = fs::remove_dir_all(&root);
     assert_eq!(output.status.code(), Some(0));
     let report = parse_diagnostics(&output);

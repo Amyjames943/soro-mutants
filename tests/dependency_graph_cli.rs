@@ -184,7 +184,9 @@ fn serde_family_is_patched_and_not_yanked() {
             "{name} 1.0.229 is yanked; lock a non-yanked release"
         );
         assert!(
-            locked.iter().any(|version| version_parts(version) >= vec![1, 0, 230]),
+            locked
+                .iter()
+                .any(|version| version_parts(version) >= vec![1, 0, 230]),
             "{name} must resolve to a non-yanked release at least 1.0.230, got {locked:?}"
         );
     }
@@ -203,7 +205,11 @@ fn serde_family_is_patched_and_not_yanked() {
 #[test]
 fn serde_advisories_are_not_suppressed_and_audit_gate_remains() {
     let audit = repo_file(".cargo/audit.toml");
-    for id in ["RUSTSEC-2026-0649", "RUSTSEC-2026-0650", "RUSTSEC-2026-0659"] {
+    for id in [
+        "RUSTSEC-2026-0649",
+        "RUSTSEC-2026-0650",
+        "RUSTSEC-2026-0659",
+    ] {
         assert!(!audit.contains(id), "{id} must be fixed, not ignored");
     }
     assert!(audit.contains("ignore = []"), "{audit}");

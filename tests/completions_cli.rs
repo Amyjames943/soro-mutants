@@ -44,7 +44,10 @@ fn rejects_unsupported_completion_shell() {
         assert_eq!(output.status.code(), Some(2), "{shell} should be rejected");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("invalid value"), "{stderr}");
-        assert!(stderr.contains("powershell"), "possible values should list powershell: {stderr}");
+        assert!(
+            stderr.contains("powershell"),
+            "possible values should list powershell: {stderr}"
+        );
     }
 }
 
@@ -53,7 +56,14 @@ fn powershell_completion_registers_commands_and_options() {
     let script = completion("powershell");
     assert!(script.contains("Register-ArgumentCompleter"), "{script}");
     assert!(script.contains("cargo-soro-mutants"));
-    for command in ["list", "test", "clean", "validate-corpus", "operators", "completions"] {
+    for command in [
+        "list",
+        "test",
+        "clean",
+        "validate-corpus",
+        "operators",
+        "completions",
+    ] {
         assert!(
             script.contains(&format!("'{command}'")),
             "PowerShell completion should offer the `{command}` command"
@@ -72,7 +82,10 @@ fn powershell_completion_registers_commands_and_options() {
             "PowerShell completion should offer `{option}`"
         );
     }
-    assert!(script.contains("AUTH-001"), "operator IDs should be completable");
+    assert!(
+        script.contains("AUTH-001"),
+        "operator IDs should be completable"
+    );
 }
 
 #[test]

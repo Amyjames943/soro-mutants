@@ -54,15 +54,23 @@ impl TypedValueParser for OperatorValueParser {
         let value = value.to_str().ok_or_else(|| {
             clap::Error::raw(ErrorKind::InvalidUtf8, "operator ID must be valid UTF-8")
         })?;
-        parse_operator(value).map_err(|message| clap::Error::raw(ErrorKind::ValueValidation, message))
+        if value.is_empty() {
+            return Err(clap::Error::raw(
+                ErrorKind::ValueValidation,
+                "a value is required for --operator <OPERATOR>",
+            ));
+        }
+        parse_operator(value).map_err(|message| {
+            clap::Error::raw(
+                ErrorKind::ValueValidation,
+                format!("invalid value {value:?} for --operator <OPERATOR>: {message}"),
+            )
+        })
     }
 
     fn possible_values(&self) -> Option<Box<dyn Iterator<Item = PossibleValue> + '_>> {
         Some(Box::new(
-            KNOWN_OPERATOR_IDS
-                .iter()
-                .copied()
-                .map(PossibleValue::new),
+            KNOWN_OPERATOR_IDS.iter().copied().map(PossibleValue::new),
         ))
     }
 }
@@ -3186,12 +3194,8 @@ fn run() -> Result<()> {
                 )?;
                 let after_changed = mutants.len();
                 let mutants = select_shard(mutants, shard);
-                let selection = selection_filters.empty_selection(
-                    &root,
-                    stats,
-                    after_discovery,
-                    after_changed,
-                );
+                let selection =
+                    selection_filters.empty_selection(&root, stats, after_discovery, after_changed);
                 if json_diagnostics {
                     diagnostics::emit_json_report(&diagnostics::discovery_diagnostics(
                         &selection,

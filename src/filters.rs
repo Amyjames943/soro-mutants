@@ -146,9 +146,7 @@ fn edit_distance(left: &str, right: &str) -> usize {
         current[0] = i + 1;
         for (j, right_ch) in right.iter().enumerate() {
             let substitution = previous[j] + usize::from(left_ch != right_ch);
-            current[j + 1] = (previous[j + 1] + 1)
-                .min(current[j] + 1)
-                .min(substitution);
+            current[j + 1] = (previous[j + 1] + 1).min(current[j] + 1).min(substitution);
         }
         std::mem::swap(&mut previous, &mut current);
     }
@@ -345,7 +343,9 @@ mod tests {
         );
         let error = parse_operator("AUTH-009").unwrap_err();
         assert!(error.contains("unknown operator ID \"AUTH-009\" is not recognized"));
-        assert!(error.contains("did you mean AUTH-001, AUTH-002, AUTH-003, AUTH-004, AUTH-005, AUTH-006, AUTH-007?"));
+        assert!(error.contains(
+            "did you mean AUTH-001, AUTH-002, AUTH-003, AUTH-004, AUTH-005, AUTH-006, AUTH-007?"
+        ));
         assert!(!error.contains("CALL-001"));
     }
 
