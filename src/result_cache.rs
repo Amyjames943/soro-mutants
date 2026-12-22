@@ -33,6 +33,8 @@ pub(crate) struct ResultCacheIdentity {
     pub(crate) test_dir: Option<String>,
     pub(crate) exclude_globs: Vec<String>,
     pub(crate) shard: Option<String>,
+    #[serde(default)]
+    pub(crate) sample: Option<String>,
     pub(crate) changed_file: Vec<String>,
     pub(crate) diff_base: Option<String>,
     pub(crate) changed_functions: bool,
