@@ -130,7 +130,7 @@ fn generated_scripts_call_the_package_helper_for_package_flags() {
         .unwrap();
     assert!(!String::from_utf8(zsh.stdout)
         .unwrap()
-        .contains("complete-packages"));
+        .contains("$(cargo-soro-mutants complete-packages"));
 }
 
 #[test]
